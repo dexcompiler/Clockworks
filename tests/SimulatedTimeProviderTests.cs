@@ -159,10 +159,30 @@ public sealed class SimulatedTimeProviderTests
         Assert.Equal(1, box.Value);
     }
 
+    [Fact]
+    public void Periodic_timer_callback_can_dispose_its_original_schedule()
+    {
+        var tp = SimulatedTimeProvider.FromEpoch();
+        var interval = TimeSpan.FromSeconds(1);
+        var calls = 0;
+        ITimer? timer = null;
+        using var owned = timer = tp.CreateTimer(_ =>
+        {
+            timer!.Dispose();
+            calls++;
+        }, null, interval, interval);
+
+        tp.Advance(interval);
+        Assert.Equal(1, calls);
+        tp.Advance(interval);
+        Assert.Equal(1, calls);
+        Assert.False(timer.Change(interval, interval));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void Timer_callback_can_dispose_itself(bool periodic)
+    public void Timer_callback_can_change_its_schedule_then_dispose_itself(bool periodic)
     {
         var tp = SimulatedTimeProvider.FromEpoch();
 
@@ -521,7 +541,10 @@ public sealed class SimulatedTimeProviderTests
     [Theory]
     [InlineData("disposed")]
     [InlineData("fired")]
-    public void An_unreferenced_finished_timer_is_collectible_even_with_a_stale_entry(string ending)
+    [InlineData("created-disabled")]
+    [InlineData("disabled-pending")]
+    [InlineData("disabled-after-fire")]
+    public void An_unreferenced_inactive_timer_is_collectible_even_with_stale_entries(string ending)
     {
         var tp = SimulatedTimeProvider.FromEpoch();
         var live = new ITimer[4];
@@ -530,7 +553,7 @@ public sealed class SimulatedTimeProviderTests
             live[i] = tp.CreateTimer(static _ => { }, state: null, dueTime: TimeSpan.FromHours(1), period: Timeout.InfiniteTimeSpan);
         }
 
-        // Four live timers outnumber the one stale entry, and it is due after them, so the queue keeps it.
+        // The live timers outnumber any stale entries, which are due after them, so the queue keeps those entries.
         var (timer, callbackTarget, state) = ArmAndFinish(tp, ending);
         GC.Collect();
         GC.WaitForPendingFinalizers();
@@ -548,18 +571,49 @@ public sealed class SimulatedTimeProviderTests
     {
         var state = new object();
         var callbackTarget = new CallbackTarget();
-        var timer = tp.CreateTimer(callbackTarget.Invoke, state, TimeSpan.FromHours(2), Timeout.InfiniteTimeSpan);
+        var dueTime = ending == "created-disabled" ? Timeout.InfiniteTimeSpan : TimeSpan.FromHours(2);
+        var timer = tp.CreateTimer(callbackTarget.Invoke, state, dueTime, Timeout.InfiniteTimeSpan);
         if (ending == "disposed")
         {
             timer.Dispose();
         }
-        else
+        else if (ending is "fired" or "disabled-after-fire")
         {
             Assert.True(timer.Change(TimeSpan.FromMilliseconds(1), Timeout.InfiniteTimeSpan));
             tp.Advance(TimeSpan.FromMilliseconds(1));
         }
 
+        if (ending is "disabled-pending" or "disabled-after-fire")
+        {
+            Assert.True(timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan));
+        }
+
         return (new WeakReference(timer), new WeakReference(callbackTarget), new WeakReference(state));
+    }
+
+    [Fact]
+    public void Disabled_timers_do_not_fire_at_the_maximum_scheduler_timestamp()
+    {
+        var tp = SimulatedTimeProvider.FromEpoch();
+        var disabledCalls = 0;
+        var finiteCalls = 0;
+        using var createdDisabled = tp.CreateTimer(_ => disabledCalls++, null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        using var disabledByChange = tp.CreateTimer(_ => disabledCalls++, null, TimeSpan.Zero, Timeout.InfiniteTimeSpan);
+        Assert.True(disabledByChange.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan));
+        using var atMaximum = tp.CreateTimer(_ => finiteCalls++, null, TimeSpan.MaxValue, Timeout.InfiniteTimeSpan);
+
+        var remaining = long.MaxValue;
+        while (remaining > 0)
+        {
+            tp.SetUtcNow(DateTimeOffset.MinValue);
+            var by = Math.Min(remaining, DateTimeOffset.MaxValue.Ticks);
+            tp.Advance(TimeSpan.FromTicks(by));
+            remaining -= by;
+        }
+
+        Assert.Equal(long.MaxValue, tp.GetTimestamp());
+        Assert.Equal(1, finiteCalls);
+        Assert.Equal(0, disabledCalls);
     }
 
     [Fact]
@@ -622,15 +676,23 @@ public sealed class SimulatedTimeProviderTests
         tp.Advance(TimeSpan.Zero);
         Assert.Equal(5, count.Value);
 
+        Assert.Equal(0, tp.Statistics.TimersDisposed);
         if (asyncDispose)
         {
             await timer.DisposeAsync();
+            Assert.Equal(1, tp.Statistics.TimersDisposed);
+            await timer.DisposeAsync();
+            timer.Dispose();
         }
         else
         {
             timer.Dispose();
+            Assert.Equal(1, tp.Statistics.TimersDisposed);
+            timer.Dispose();
+            await timer.DisposeAsync();
         }
 
+        Assert.Equal(1, tp.Statistics.TimersDisposed);
         Assert.False(timer.Change(TimeSpan.Zero, Timeout.InfiniteTimeSpan));
         tp.Advance(TimeSpan.Zero);
         Assert.Equal(5, count.Value);
@@ -699,8 +761,10 @@ public sealed class SimulatedTimeProviderTests
         }
     }
 
-    [Fact]
-    public async Task Concurrent_change_and_dispose_invalidate_occurrences_already_collected_by_advance()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Concurrent_change_and_dispose_invalidate_occurrences_already_collected_by_advance(bool disable)
     {
         var tp = SimulatedTimeProvider.FromEpoch();
         var limit = TimeSpan.FromSeconds(10);
@@ -720,7 +784,8 @@ public sealed class SimulatedTimeProviderTests
         try
         {
             await entered.Task.WaitAsync(limit);
-            var change = Task.Run(() => first.Change(TimeSpan.Zero, Timeout.InfiniteTimeSpan));
+            var dueTime = disable ? Timeout.InfiniteTimeSpan : TimeSpan.Zero;
+            var change = Task.Run(() => first.Change(dueTime, Timeout.InfiniteTimeSpan));
             var dispose = Task.Run(second.Dispose);
             await Task.WhenAll(change, dispose).WaitAsync(limit);
             Assert.True(await change);
@@ -734,7 +799,7 @@ public sealed class SimulatedTimeProviderTests
         Assert.Equal(0, changed.Value);
         Assert.Equal(0, disposed.Value);
         tp.Advance(TimeSpan.Zero);
-        Assert.Equal(1, changed.Value);
+        Assert.Equal(disable ? 0 : 1, changed.Value);
         Assert.Equal(0, disposed.Value);
     }
 }

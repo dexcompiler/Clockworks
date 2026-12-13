@@ -30,9 +30,9 @@ let ``Advance statistics track calls and ticks`` (advances: uint16 list) =
 
     stats.AdvanceCalls = expectedCalls && stats.AdvanceTicks = expectedTicks
 
-/// Property: Creating timers updates queue statistics deterministically.
+/// Property: Creation and Change count independently of whether a timer is enqueued.
 [<Property>]
-let ``Timer creation updates queue statistics`` (count: byte) =
+let ``Disabled timers only update queue statistics when armed`` (count: byte) =
     let safeCount = int count % 20 + 1
     let timeProvider = new SimulatedTimeProvider()
     let stats = timeProvider.Statistics
@@ -42,13 +42,29 @@ let ``Timer creation updates queue statistics`` (count: byte) =
         [ for _ in 1..safeCount ->
             timeProvider.CreateTimer((fun _ -> ()), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan) ]
 
-    let ok =
+    let creationOk =
         stats.TimersCreated = int64 safeCount
-        && stats.MaxQueueLength = int64 safeCount
+        && stats.MaxQueueLength = 0L
+        && stats.QueueEnqueues = 0L
+
+    let disable (timer: ITimer) = timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan)
+    let initiallyDisabled = timers |> List.map disable |> List.forall id
+    let disabledOk = stats.TimerChanges = int64 safeCount && stats.QueueEnqueues = 0L && stats.MaxQueueLength = 0L
+
+    let armed =
+        timers
+        |> List.map (fun timer -> timer.Change(TimeSpan.FromMilliseconds(1.0), Timeout.InfiniteTimeSpan))
+        |> List.forall id
+    let armedOk = stats.QueueEnqueues = int64 safeCount && stats.MaxQueueLength = int64 safeCount
+
+    let disabledAgain = timers |> List.map disable |> List.forall id
+    let finalOk =
+        stats.TimerChanges = 3L * int64 safeCount
         && stats.QueueEnqueues = int64 safeCount
+        && stats.MaxQueueLength = int64 safeCount
 
     timers |> List.iter (fun timer -> timer.Dispose())
-    ok
+    creationOk && initiallyDisabled && disabledOk && armed && armedOk && disabledAgain && finalOk
 
 /// Property: Timer Change operations are recorded in statistics.
 [<Property>]

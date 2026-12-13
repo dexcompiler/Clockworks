@@ -195,7 +195,7 @@ let ``GetElapsedTime matches advanced time`` (advanceMs: uint16) =
 
 /// Reference model for the timer queue: each advance fires every live timer that is due, once, in (due, id) order;
 /// a periodic timer is rescheduled one period after the advanced-to time. Only disposed timers refuse Change.
-/// None means no queue entry; an infinite due time is represented by Int64.MaxValue. The queue never holds
+/// None means no queue entry, including when a timer is disabled with an infinite due time. The queue never holds
 /// more than twice the peak number of scheduled timers, however many have been changed or disposed.
 type private ModelTimer = { Id: int; mutable Due: int64 option; mutable Period: int64; mutable Disposed: bool }
 
@@ -219,7 +219,7 @@ let ``Timers fire as a reference model says under change and dispose`` (ops: (by
     let periodSpan period =
         if period = 0L then System.Threading.Timeout.InfiniteTimeSpan else TimeSpan.FromMilliseconds(float period)
 
-    let absoluteDue due = Some (due |> Option.map ((+) now) |> Option.defaultValue Int64.MaxValue)
+    let absoluteDue due = due |> Option.map ((+) now)
 
     // Always exercise a fired one-shot's rearm, using generated timing and period, even when shrinking the sequence.
     let first, second = ops |> List.tryHead |> Option.map (fun (_, a, b) -> a, b) |> Option.defaultValue (0uy, 0uy)
