@@ -30,7 +30,7 @@ public sealed class SimulatedTimeProviderStatistics
     public long TimerChanges => Volatile.Read(ref _timerChanges);
 
     /// <summary>
-    /// Total number of timers disposed.
+    /// Total number of timers explicitly disposed with <c>Dispose</c> or <c>DisposeAsync</c>.
     /// </summary>
     public long TimersDisposed => Volatile.Read(ref _timersDisposed);
 

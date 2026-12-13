@@ -25,7 +25,7 @@ public sealed class SimulatedTimeProvider : TimeProvider
     // holds. Change supersedes a timer's entry and Dispose abandons it, leaving the stale entry in place: Advance
     // discards stale entries that reach the head, and the queue is rebuilt from live entries whenever stale ones
     // outnumber them, so it never holds more than about twice the live timers.
-    private readonly PriorityQueue<(ScheduledTimer Timer, long Version), (long DueAtTicks, long Id)> _queue;
+    private readonly PriorityQueue<(QueueReference Reference, long Version), (long DueAtTicks, long Id)> _queue = new();
 
     // Timers whose current entry is in the queue; every other queued entry is stale.
     private int _queued;
@@ -46,7 +46,6 @@ public sealed class SimulatedTimeProvider : TimeProvider
         _localTimeZone = localTimeZone ?? TimeZoneInfo.Utc;
 
         _schedulerTicks = 0;
-        _queue = new PriorityQueue<(ScheduledTimer Timer, long Version), (long DueAtTicks, long Id)>();
     }
 
     /// <summary>
@@ -152,7 +151,8 @@ public sealed class SimulatedTimeProvider : TimeProvider
 
             while (_queue.TryPeek(out var entry, out var priority))
             {
-                if (IsStale(entry))
+                var timer = GetCurrentTimer(entry);
+                if (timer is null)
                 {
                     _queue.Dequeue();
                     continue;
@@ -164,16 +164,18 @@ public sealed class SimulatedTimeProvider : TimeProvider
                 }
 
                 _queue.Dequeue();
-                Unqueue(entry.Timer);
                 due ??= [];
-                due.Add(entry);
+                due.Add((timer, entry.Version));
 
                 // Periodic timers: coalesce on jump; schedule next occurrence from "now".
-                if (entry.Timer.PeriodTicks > 0)
+                if (timer.PeriodTicks > 0)
                 {
-                    entry.Timer.DueAtTicks = _schedulerTicks + entry.Timer.PeriodTicks;
-                    Enqueue(entry.Timer);
+                    _queue.Enqueue(entry, (_schedulerTicks + timer.PeriodTicks, priority.Id));
                     Statistics.RecordPeriodicReschedule(_queue.Count);
+                }
+                else
+                {
+                    Unqueue(timer);
                 }
             }
 
@@ -186,52 +188,25 @@ public sealed class SimulatedTimeProvider : TimeProvider
         }
 
         // Fire callbacks outside lock. A callback may dispose or reschedule a timer that this advance has already
-        // found due; such a timer does not fire for this occurrence.
-        var next = 0;
-        try
+        // found due; such a timer does not fire for this occurrence. If a callback throws, the rest of the batch
+        // is skipped. Its one-shots are already idle, and periodic timers keep their next occurrence.
+        foreach (var (timer, version) in due)
         {
-            for (; next < due.Count; next++)
+            TimerCallback? callback;
+            object? state;
+            lock (_gate)
             {
-                var (timer, version) = due[next];
-                TimerCallback? callback;
-                object? state;
-                lock (_gate)
+                if (timer.IsDisposed || timer.Version != version)
                 {
-                    if (timer.IsDisposed || timer.Version != version)
-                    {
-                        continue;
-                    }
-
-                    callback = timer.Callback;
-                    state = timer.State;
-                    if (timer.PeriodTicks == 0)
-                    {
-                        timer.MarkDisposed();
-                    }
+                    continue;
                 }
 
-                Statistics.RecordCallbackFired();
-                callback!(state);
+                callback = timer.Callback;
+                state = timer.State;
             }
-        }
-        finally
-        {
-            if (next < due.Count)
-            {
-                // A callback threw. The one-shot timers this advance found due and did not reach are spent, as they
-                // were when Advance marked them on collection; periodic ones keep their next occurrence.
-                lock (_gate)
-                {
-                    for (var i = next + 1; i < due.Count; i++)
-                    {
-                        var (timer, version) = due[i];
-                        if (timer.PeriodTicks == 0 && !timer.IsDisposed && timer.Version == version)
-                        {
-                            timer.MarkDisposed();
-                        }
-                    }
-                }
-            }
+
+            Statistics.RecordCallbackFired();
+            callback!(state);
         }
     }
 
@@ -243,6 +218,11 @@ public sealed class SimulatedTimeProvider : TimeProvider
     /// <summary>
     /// Creates a timer whose due/period are driven by the simulated scheduler time.
     /// </summary>
+    /// <remarks>
+    /// A zero due time runs on the next <see cref="Advance"/>, including an advance by zero.
+    /// A one-shot timer can be rearmed with <see cref="ITimer.Change"/> after firing or from its own callback.
+    /// The timer retains its callback and state until it is disposed or becomes unreachable.
+    /// </remarks>
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
     {
         ArgumentNullException.ThrowIfNull(callback);
@@ -259,38 +239,42 @@ public sealed class SimulatedTimeProvider : TimeProvider
 
         lock (_gate)
         {
-            var id = Interlocked.Increment(ref _nextId);
+            var id = ++_nextId;
             var dueTicks = dueTime == Timeout.InfiniteTimeSpan ? long.MaxValue : _schedulerTicks + dueTime.Ticks;
             var periodTicks = period == Timeout.InfiniteTimeSpan ? 0 : period.Ticks;
 
-            var timer = new ScheduledTimer(this, id, callback, state, dueTicks, periodTicks);
-            Enqueue(timer);
+            var timer = new ScheduledTimer(this, id, callback, state, periodTicks);
+            Enqueue(timer, dueTicks);
             Statistics.RecordTimerCreated(_queue.Count);
             return timer;
         }
     }
 
-    // Queues the timer's current schedule. Callers hold _gate.
-    private void Enqueue(ScheduledTimer timer)
+    // Queues a timer that has no current entry. Callers hold _gate.
+    private void Enqueue(ScheduledTimer timer, long dueAtTicks)
     {
-        _queue.Enqueue((timer, timer.Version), (timer.DueAtTicks, timer.Id));
-        timer.Queued = true;
+        var reference = timer.Reference;
+        _queue.Enqueue((reference, timer.Version), (dueAtTicks, timer.Id));
+        reference.Timer = timer;
         _queued++;
     }
 
     // The timer's queued entry has been dequeued, superseded or abandoned. Callers hold _gate.
     private void Unqueue(ScheduledTimer timer)
     {
-        if (timer.Queued)
+        if (timer.Reference.Timer is not null)
         {
-            timer.Queued = false;
+            timer.Reference.Timer = null;
             _queued--;
         }
     }
 
     // An entry is current only while its timer is queued at the entry's version. Callers hold _gate.
-    private static bool IsStale((ScheduledTimer Timer, long Version) entry) =>
-        !entry.Timer.Queued || entry.Version != entry.Timer.Version;
+    private static ScheduledTimer? GetCurrentTimer((QueueReference Reference, long Version) entry)
+    {
+        var timer = entry.Reference.Timer;
+        return timer is not null && timer.Version == entry.Version ? timer : null;
+    }
 
     // Rebuilds the queue from its current entries once stale ones outnumber them, in O(n): each stale entry is
     // dropped once, so the rebuilds cost O(1) per change or disposal amortized. Callers hold _gate.
@@ -301,10 +285,10 @@ public sealed class SimulatedTimeProvider : TimeProvider
             return;
         }
 
-        var current = new List<((ScheduledTimer Timer, long Version) Entry, (long DueAtTicks, long Id) Priority)>(_queued);
+        var current = new List<((QueueReference Reference, long Version) Entry, (long DueAtTicks, long Id) Priority)>(_queued);
         foreach (var item in _queue.UnorderedItems)
         {
-            if (!IsStale(item.Element))
+            if (GetCurrentTimer(item.Element) is not null)
             {
                 current.Add(item);
             }
@@ -312,6 +296,13 @@ public sealed class SimulatedTimeProvider : TimeProvider
 
         _queue.Clear();
         _queue.EnqueueRange(current);
+    }
+
+    // All entries for a timer share this reference. Clearing it when the timer becomes idle or is disposed
+    // lets the timer be collected even while stale entries remain. Access is protected by _gate.
+    private sealed class QueueReference
+    {
+        public ScheduledTimer? Timer { get; set; }
     }
 
     private sealed class ScheduledTimer : ITimer
@@ -324,14 +315,12 @@ public sealed class SimulatedTimeProvider : TimeProvider
             long id,
             TimerCallback callback,
             object? state,
-            long dueAtTicks,
             long periodTicks)
         {
             _owner = owner;
             Id = id;
             Callback = callback;
             State = state;
-            DueAtTicks = dueAtTicks;
             PeriodTicks = periodTicks;
         }
 
@@ -340,7 +329,7 @@ public sealed class SimulatedTimeProvider : TimeProvider
         /// </summary>
         public long Id { get; }
         /// <summary>
-        /// Gets the delegate to invoke when the timer fires, or null once the timer is disposed or spent.
+        /// Gets the delegate to invoke when the timer fires, or null once the timer is disposed.
         /// </summary>
         public TimerCallback? Callback { get; private set; }
         /// <summary>
@@ -349,15 +338,10 @@ public sealed class SimulatedTimeProvider : TimeProvider
         public object? State { get; private set; }
 
         /// <summary>
-        /// Gets or sets whether the timer's current entry is in the owner's queue. Read and written under the
-        /// owner's lock.
+        /// Gets the reference shared by this timer's queue entries.
         /// </summary>
-        public bool Queued { get; set; }
+        public QueueReference Reference { get; } = new();
 
-        /// <summary>
-        /// Gets or sets the due time of the timer, in scheduler ticks.
-        /// </summary>
-        public long DueAtTicks { get; set; }
         /// <summary>
         /// Gets or sets the period of the timer, in scheduler ticks.
         /// </summary>
@@ -403,7 +387,6 @@ public sealed class SimulatedTimeProvider : TimeProvider
                 }
 
                 var dueTicks = dueTime == Timeout.InfiniteTimeSpan ? long.MaxValue : _owner._schedulerTicks + dueTime.Ticks;
-                DueAtTicks = dueTicks;
                 PeriodTicks = period == Timeout.InfiniteTimeSpan ? 0 : period.Ticks;
 
                 // Never reorder a queued entry: supersede it, and queue the new schedule.
@@ -411,7 +394,7 @@ public sealed class SimulatedTimeProvider : TimeProvider
                 Version++;
                 _owner.Statistics.RecordTimerChange();
                 _owner.CompactIfMostlyStale();
-                _owner.Enqueue(this);
+                _owner.Enqueue(this, dueTicks);
                 _owner.Statistics.RecordQueueEnqueue(_owner._queue.Count);
                 return true;
             }
@@ -429,7 +412,8 @@ public sealed class SimulatedTimeProvider : TimeProvider
                     return;
                 }
 
-                Release();
+                Callback = null;
+                State = null;
                 _owner.Unqueue(this);
                 _owner.CompactIfMostlyStale();
             }
@@ -444,24 +428,6 @@ public sealed class SimulatedTimeProvider : TimeProvider
         {
             Dispose();
             return ValueTask.CompletedTask;
-        }
-
-        // A one-shot timer that has fired, or been passed over by a throwing callback, is spent. Callers hold the
-        // owner's lock; the timer's entry is already out of the queue.
-        internal void MarkDisposed()
-        {
-            if (Interlocked.Exchange(ref _disposed, 1) == 0)
-            {
-                Release();
-                _owner.Statistics.RecordTimerDisposed();
-            }
-        }
-
-        // A disposed or spent timer drops its callback and state, so an entry still queued for it pins neither.
-        private void Release()
-        {
-            Callback = null;
-            State = null;
         }
     }
 }

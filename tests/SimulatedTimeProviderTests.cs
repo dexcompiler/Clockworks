@@ -159,8 +159,10 @@ public sealed class SimulatedTimeProviderTests
         Assert.Equal(1, box.Value);
     }
 
-    [Fact]
-    public void Timer_callback_can_dispose_itself()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Timer_callback_can_dispose_itself(bool periodic)
     {
         var tp = SimulatedTimeProvider.FromEpoch();
 
@@ -168,15 +170,17 @@ public sealed class SimulatedTimeProviderTests
         ITimer? timer = null;
         timer = tp.CreateTimer(_ =>
         {
-            timer!.Dispose();
+            Assert.True(timer!.Change(TimeSpan.FromSeconds(1), Timeout.InfiniteTimeSpan));
+            timer.Dispose();
             box.Value++;
-        }, state: null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+        }, state: null, TimeSpan.FromSeconds(1), periodic ? TimeSpan.FromSeconds(1) : Timeout.InfiniteTimeSpan);
 
         tp.Advance(TimeSpan.FromSeconds(1));
         Assert.Equal(1, box.Value);
 
         tp.Advance(TimeSpan.FromSeconds(10));
         Assert.Equal(1, box.Value);
+        Assert.False(timer.Change(TimeSpan.Zero, Timeout.InfiniteTimeSpan));
     }
 
     [Fact]
@@ -602,7 +606,9 @@ public sealed class SimulatedTimeProviderTests
         for (var i = 1; i <= 3; i++)
         {
             Assert.True(timer.Change(TimeSpan.FromDays(60), Timeout.InfiniteTimeSpan));
-            tp.Advance(TimeSpan.FromDays(365));
+            tp.Advance(TimeSpan.FromDays(59));
+            Assert.Equal(i, count.Value);
+            tp.Advance(TimeSpan.FromDays(306));
             Assert.Equal(i + 1, count.Value);
             tp.Advance(TimeSpan.FromDays(365));
             Assert.Equal(i + 1, count.Value);
