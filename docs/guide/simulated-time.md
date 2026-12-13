@@ -63,7 +63,7 @@ Timer callbacks are invoked **synchronously** by the thread calling `Advance()`,
 
 The timer returned by `CreateTimer(...)` implements `ITimer`, so you can reschedule it using `Change(...)` or stop it by disposing it.
 
-A one-shot timer becomes idle after firing. It can be rearmed with a new due time and period, including from within its own callback. A due time of `Timeout.InfiniteTimeSpan` disables the schedule until the next `Change`. A zero due time makes the timer eligible on the next `Advance`, including `Advance(TimeSpan.Zero)`. A disabled timer remains in the scheduler until it is changed or disposed.
+A one-shot timer becomes idle after firing. It can be rearmed with a new due time and period, including from within its own callback. A due time of `Timeout.InfiniteTimeSpan` leaves the timer unscheduled until it is armed with a finite due time. A zero due time makes the timer eligible on the next `Advance`, including `Advance(TimeSpan.Zero)`.
 
 ```csharp
 var tp = new SimulatedTimeProvider();
@@ -82,7 +82,9 @@ tp.Advance(TimeSpan.FromSeconds(1));
 // fired == 2
 ```
 
-While you hold a fired timer, it keeps its callback and state for reuse. Disposing the timer releases both and makes future calls to `Change` return `false`.
+While you hold a fired or disabled timer, it keeps its callback and state for reuse. The scheduler lets an unreferenced idle timer be collected even while stale entries await removal. Disposing the timer releases both references from the timer and makes future calls to `Change` return `false`.
+
+Changing or disposing a timer suppresses an occurrence already collected by `Advance` if it happens before the scheduler captures the callback and state under its lock. An occurrence already captured runs once with that callback and state, even if the change or disposal finishes before the callback starts.
 
 If a callback throws, `Advance` propagates the exception and skips the remaining occurrences in that batch. Skipped one-shots become idle and may be rearmed, and periodic timers keep their next scheduled occurrence.
 
