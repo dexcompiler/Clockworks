@@ -68,9 +68,9 @@ let ``Timer Change increments statistics`` (count: byte) =
     timer.Dispose()
     ok
 
-/// Property: One-shot timers update fired and disposed counters when due.
+/// Property: A firing updates the callback count; disposal updates the disposed count.
 [<Property>]
-let ``One-shot timers update fired and disposed statistics`` (count: byte) =
+let ``One-shot timers update fired statistics and count explicit disposals`` (count: byte) =
     let safeCount = int count % 20 + 1
     let timeProvider = new SimulatedTimeProvider()
     let stats = timeProvider.Statistics
@@ -84,10 +84,10 @@ let ``One-shot timers update fired and disposed statistics`` (count: byte) =
 
     let ok =
         stats.CallbacksFired = int64 safeCount
-        && stats.TimersDisposed = int64 safeCount
+        && stats.TimersDisposed = 0L
 
     timers |> List.iter (fun timer -> timer.Dispose())
-    ok
+    ok && stats.TimersDisposed = int64 safeCount
 
 /// Property: Periodic timers record reschedules when firing.
 [<Property>]
