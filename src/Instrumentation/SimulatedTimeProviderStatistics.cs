@@ -20,17 +20,17 @@ public sealed class SimulatedTimeProviderStatistics
     private long _queueEnqueues;
 
     /// <summary>
-    /// Total number of timers created.
+    /// Total number of timers created, including timers created with an infinite due time.
     /// </summary>
     public long TimersCreated => Volatile.Read(ref _timersCreated);
 
     /// <summary>
-    /// Total number of successful timer <c>Change</c> operations.
+    /// Total number of successful timer <c>Change</c> operations, including changes to an infinite due time.
     /// </summary>
     public long TimerChanges => Volatile.Read(ref _timerChanges);
 
     /// <summary>
-    /// Total number of timers disposed.
+    /// Total number of timers explicitly disposed with <c>Dispose</c> or <c>DisposeAsync</c>.
     /// </summary>
     public long TimersDisposed => Volatile.Read(ref _timersDisposed);
 
@@ -55,20 +55,16 @@ public sealed class SimulatedTimeProviderStatistics
     public long AdvanceTicks => Volatile.Read(ref _advanceTicks);
 
     /// <summary>
-    /// Maximum observed timer queue length.
+    /// Maximum number of entries observed in the timer queue, including stale entries awaiting removal.
     /// </summary>
     public long MaxQueueLength => Volatile.Read(ref _maxQueueLength);
 
     /// <summary>
-    /// Total number of times a timer was enqueued (including reschedules).
+    /// Total enqueues for finite due times, including reschedules. Internal compaction does not count as an enqueue.
     /// </summary>
     public long QueueEnqueues => Volatile.Read(ref _queueEnqueues);
 
-    internal void RecordTimerCreated(int queueLength)
-    {
-        Interlocked.Increment(ref _timersCreated);
-        RecordQueueEnqueue(queueLength);
-    }
+    internal void RecordTimerCreated() => Interlocked.Increment(ref _timersCreated);
 
     internal void RecordQueueEnqueue(int queueLength)
     {

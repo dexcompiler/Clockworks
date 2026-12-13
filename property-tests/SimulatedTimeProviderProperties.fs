@@ -194,10 +194,10 @@ let ``GetElapsedTime matches advanced time`` (advanceMs: uint16) =
     abs (elapsed.TotalMilliseconds - expectedElapsed.TotalMilliseconds) < 0.01
 
 /// Reference model for the timer queue: each advance fires every live timer that is due, once, in (due, id) order;
-/// a periodic timer is rescheduled one period after the advanced-to time; a disposed timer, or a one-shot timer
-/// that has fired, refuses Change. A due of None never comes. The queue never holds more than twice the most
-/// timers live at once, however many have been changed or disposed.
-type private ModelTimer = { Id: int; mutable Due: int64 option; mutable Period: int64; mutable Done: bool }
+/// a periodic timer is rescheduled one period after the advanced-to time. Only disposed timers refuse Change.
+/// None means no queue entry, including when a timer is disabled with an infinite due time. The queue never holds
+/// more than twice the peak number of scheduled timers, however many have been changed or disposed.
+type private ModelTimer = { Id: int; mutable Due: int64 option; mutable Period: int64; mutable Disposed: bool }
 
 /// Property: under any sequence of create, change, dispose and advance, timers fire as the reference model says
 [<Property(MaxTest = 500)>]
@@ -219,38 +219,48 @@ let ``Timers fire as a reference model says under change and dispose`` (ops: (by
     let periodSpan period =
         if period = 0L then System.Threading.Timeout.InfiniteTimeSpan else TimeSpan.FromMilliseconds(float period)
 
-    for (kind, a, b) in List.truncate 60 ops do
+    let absoluteDue due = due |> Option.map ((+) now)
+
+    // Always exercise a fired one-shot's rearm, using generated timing and period, even when shrinking the sequence.
+    let first, second = ops |> List.tryHead |> Option.map (fun (_, a, b) -> a, b) |> Option.defaultValue (0uy, 0uy)
+    let initialDue = first % 7uy
+    let required = [ (0uy, initialDue, 1uy); (3uy, initialDue, 0uy); (1uy, 0uy, second); (3uy, 29uy, 0uy) ]
+
+    for (kind, a, b) in required @ List.truncate 60 ops do
         match kind % 4uy with
         | 0uy ->
             let id = model.Count
             let due, period = dueOf a, periodOf b
-            model.Add({ Id = id; Due = due |> Option.map ((+) now); Period = period; Done = false })
+            model.Add({ Id = id; Due = absoluteDue due; Period = period; Disposed = false })
             timers.Add(timeProvider.CreateTimer((fun state -> fired.Add(unbox<int> state)), box id, dueSpan due, periodSpan period))
-            mostLive <- max mostLive (model |> Seq.filter (fun timer -> not timer.Done) |> Seq.length)
         | 1uy when model.Count > 0 ->
             let timer = model[int a % model.Count]
             let due, period = dueOf b, periodOf (a ^^^ b)
-            let expected = not timer.Done
+            let expected = not timer.Disposed
             if expected then
-                timer.Due <- due |> Option.map ((+) now)
+                timer.Due <- absoluteDue due
                 timer.Period <- period
-            agrees <- agrees && timers[timer.Id].Change(dueSpan due, periodSpan period) = expected
+            let changed = timers[timer.Id].Change(dueSpan due, periodSpan period)
+            agrees <- agrees && changed = expected
         | 2uy when model.Count > 0 ->
             let timer = model[int a % model.Count]
-            timer.Done <- true
+            timer.Disposed <- true
+            timer.Due <- None
             timers[timer.Id].Dispose()
         | _ ->
             let by = int64 (a % 30uy)
             now <- now + by
             let due =
                 model
-                |> Seq.filter (fun timer -> not timer.Done && timer.Due |> Option.exists (fun d -> d <= now))
+                |> Seq.filter (fun timer -> timer.Due |> Option.exists (fun d -> d <= now))
                 |> Seq.sortBy (fun timer -> timer.Due.Value, timer.Id)
                 |> Seq.toList
             for timer in due do
-                if timer.Period > 0L then timer.Due <- Some (now + timer.Period) else timer.Done <- true
+                timer.Due <- if timer.Period > 0L then Some (now + timer.Period) else None
             fired.Clear()
             timeProvider.Advance(TimeSpan.FromMilliseconds(float by))
             agrees <- agrees && List.ofSeq fired = (due |> List.map (fun timer -> timer.Id))
+
+        mostLive <- max mostLive (model |> Seq.filter (fun timer -> timer.Due.IsSome) |> Seq.length)
 
     agrees && timeProvider.Statistics.MaxQueueLength <= 2L * int64 mostLive

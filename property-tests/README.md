@@ -176,7 +176,7 @@ Tests for statistics counters on simulated time and timeouts.
 - ✅ **Advance accounting**: Advance call/tick totals match inputs
 - ✅ **Timer creation**: Queue and creation counters reflect scheduled timers
 - ✅ **Timer changes**: Change operations increment the counter
-- ✅ **Callback tracking**: One-shot timers record fired/disposed counts
+- ✅ **Callback tracking**: One-shot firings and explicit disposals update their respective counters
 - ✅ **Periodic reschedules**: Periodic timers record reschedule events
 - ✅ **Timeout accounting**: Fired/disposed counts update for positive timeouts
 - ✅ **Immediate timeout**: Non-positive timeouts record fired/disposed immediately
