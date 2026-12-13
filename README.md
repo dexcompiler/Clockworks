@@ -58,6 +58,10 @@ using var timer = tp.CreateTimer(_ => fired++, null, TimeSpan.FromSeconds(1), Ti
 
 tp.Advance(TimeSpan.FromSeconds(1));
 // fired == 1
+
+timer.Change(TimeSpan.FromSeconds(1), Timeout.InfiniteTimeSpan);
+tp.Advance(TimeSpan.FromSeconds(1));
+// fired == 2
 ```
 
 ### TimeProvider-driven timeouts

@@ -143,7 +143,7 @@ The `property-tests/` project contains FsCheck-based property tests that exercis
 - Advance call/tick totals match inputs
 - Timer creation updates queue counts
 - Timer change operations are recorded
-- One-shot timers record fired/disposed counts
+- One-shot firings and explicit disposals update their respective counters
 - Periodic timers record reschedules
 - Timeout statistics update after positive timeouts
 - Non-positive timeouts record fired/disposed immediately

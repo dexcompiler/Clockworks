@@ -39,6 +39,12 @@ internal static class SimulatedTimeProviderShowcase
         Dump(fired);
 
         Console.WriteLine();
+        Console.WriteLine("Rearming the fired one-shot for +2s:");
+        p.Change(TimeSpan.FromSeconds(2), Timeout.InfiniteTimeSpan);
+        tp.Advance(TimeSpan.FromSeconds(2));
+        Dump(fired);
+
+        Console.WriteLine();
         Console.WriteLine("Final statistics:");
         PrintStats(tp.Statistics);
 

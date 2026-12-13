@@ -63,6 +63,8 @@ Timer callbacks are invoked **synchronously** by the thread calling `Advance()`,
 
 The timer returned by `CreateTimer(...)` implements `ITimer`, so you can reschedule it using `Change(...)` or stop it by disposing it.
 
+A one-shot timer becomes idle after firing. It can be rearmed with a new due time and period, including from within its own callback. A due time of `Timeout.InfiniteTimeSpan` disables the schedule until the next `Change`. A zero due time makes the timer eligible on the next `Advance`, including `Advance(TimeSpan.Zero)`. A disabled timer remains in the scheduler until it is changed or disposed.
+
 ```csharp
 var tp = new SimulatedTimeProvider();
 var fired = 0;
@@ -74,11 +76,21 @@ timer.Change(TimeSpan.FromSeconds(1), Timeout.InfiniteTimeSpan);
 
 tp.Advance(TimeSpan.FromSeconds(1));
 // fired == 1
+
+timer.Change(TimeSpan.FromSeconds(1), Timeout.InfiniteTimeSpan);
+tp.Advance(TimeSpan.FromSeconds(1));
+// fired == 2
 ```
+
+While you hold a fired timer, it keeps its callback and state for reuse. Disposing the timer releases both and makes future calls to `Change` return `false`.
+
+If a callback throws, `Advance` propagates the exception and skips the remaining occurrences in that batch. Skipped one-shots become idle and may be rearmed, and periodic timers keep their next scheduled occurrence.
+
+On .NET 10, `CancellationTokenSource.TryReset()` returns `false` for a source backed by a custom provider timer. `CancelAfter(...)` can still reschedule that source before cancellation.
 
 ## Periodic Timers
 
-Periodic timers are rescheduled after each callback. By default, `SimulatedTimeProvider` **coalesces** periodic timers on large time jumps: if a single `Advance()` spans multiple periods, the callback fires **once**, and the next occurrence is scheduled from “now”.
+Periodic timers are rescheduled before callbacks run. By default, `SimulatedTimeProvider` **coalesces** periodic timers on large time jumps: if a single `Advance()` spans multiple periods, the callback fires **once**, and the next occurrence is scheduled from “now”.
 
 ```csharp
 var tp = new SimulatedTimeProvider();
@@ -114,4 +126,4 @@ tp.Advance(TimeSpan.FromSeconds(1));
 dotnet run --project demo/Clockworks.Demo -- simulated-time
 ```
 
-This demo shows simulated timers, periodic timer coalescing, and scheduler statistics in action.
+This demo shows one-shot rearming, periodic timer coalescing, and scheduler statistics.

@@ -7,6 +7,12 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+### Fixed
+- `SimulatedTimeProvider`: one-shot timers can be rearmed with `ITimer.Change` after firing, including from their own callback. A one-shot occurrence skipped after an earlier callback throws can also be rearmed.
+
+### Changed
+- A reachable, idle one-shot timer keeps its callback and state until disposal. Stale queue entries do not keep idle one-shot timers alive. `TimersDisposed` counts only explicit disposal.
+
 ## [1.4.1] - 2026-10-14
 
 ### Fixed

@@ -27,6 +27,8 @@ Key counters include:
 - `AdvanceCalls`, `AdvanceTicks`
 - `QueueEnqueues`, `MaxQueueLength`
 
+`TimersDisposed` counts calls that dispose a timer through `Dispose` or `DisposeAsync`, once per timer. A one-shot firing increments `CallbacksFired` and the timer stays available for `Change`.
+
 You can reset counters between test phases:
 
 ```csharp
