@@ -132,6 +132,11 @@ public sealed class SimulatedTimeProvider : TimeProvider
     /// <summary>
     /// Advances scheduler time and wall time forward by the same amount, firing any due timers.
     /// </summary>
+    /// <remarks>
+    /// Changing or disposing a timer suppresses a collected occurrence if it happens before this method captures
+    /// the callback and state under the scheduler lock. After capture, the occurrence still runs with that callback
+    /// and state, even if the change or disposal finishes before the callback starts.
+    /// </remarks>
     /// <param name="by">Amount to advance; must be non-negative.</param>
     public void Advance(TimeSpan by)
     {
@@ -187,9 +192,9 @@ public sealed class SimulatedTimeProvider : TimeProvider
             return;
         }
 
-        // Fire callbacks outside lock. A callback may dispose or reschedule a timer that this advance has already
-        // found due; such a timer does not fire for this occurrence. If a callback throws, the rest of the batch
-        // is skipped. Its one-shots are already idle, and periodic timers keep their next occurrence.
+        // A change or disposal can suppress a collected occurrence until the callback and state are captured under
+        // the lock. Invoke the captured callback outside the lock. If it throws, skip the rest of the batch.
+        // Its one-shots are already idle, and periodic timers keep their next occurrence.
         foreach (var (timer, version) in due)
         {
             TimerCallback? callback;
@@ -220,6 +225,7 @@ public sealed class SimulatedTimeProvider : TimeProvider
     /// </summary>
     /// <remarks>
     /// A zero due time runs on the next <see cref="Advance"/>, including an advance by zero.
+    /// An infinite due time leaves the timer unscheduled until it is armed with <see cref="ITimer.Change"/>.
     /// A one-shot timer can be rearmed with <see cref="ITimer.Change"/> after firing or from its own callback.
     /// The timer retains its callback and state until it is disposed or becomes unreachable.
     /// </remarks>
@@ -240,12 +246,15 @@ public sealed class SimulatedTimeProvider : TimeProvider
         lock (_gate)
         {
             var id = ++_nextId;
-            var dueTicks = dueTime == Timeout.InfiniteTimeSpan ? long.MaxValue : _schedulerTicks + dueTime.Ticks;
             var periodTicks = period == Timeout.InfiniteTimeSpan ? 0 : period.Ticks;
 
             var timer = new ScheduledTimer(this, id, callback, state, periodTicks);
-            Enqueue(timer, dueTicks);
-            Statistics.RecordTimerCreated(_queue.Count);
+            Statistics.RecordTimerCreated();
+            if (dueTime != Timeout.InfiniteTimeSpan)
+            {
+                Enqueue(timer, _schedulerTicks + dueTime.Ticks);
+            }
+
             return timer;
         }
     }
@@ -253,18 +262,20 @@ public sealed class SimulatedTimeProvider : TimeProvider
     // Queues a timer that has no current entry. Callers hold _gate.
     private void Enqueue(ScheduledTimer timer, long dueAtTicks)
     {
-        var reference = timer.Reference;
+        var reference = timer.Reference ??= new QueueReference();
         _queue.Enqueue((reference, timer.Version), (dueAtTicks, timer.Id));
         reference.Timer = timer;
         _queued++;
+        Statistics.RecordQueueEnqueue(_queue.Count);
     }
 
     // The timer's queued entry has been dequeued, superseded or abandoned. Callers hold _gate.
     private void Unqueue(ScheduledTimer timer)
     {
-        if (timer.Reference.Timer is not null)
+        var reference = timer.Reference;
+        if (reference?.Timer is not null)
         {
-            timer.Reference.Timer = null;
+            reference.Timer = null;
             _queued--;
         }
     }
@@ -338,9 +349,9 @@ public sealed class SimulatedTimeProvider : TimeProvider
         public object? State { get; private set; }
 
         /// <summary>
-        /// Gets the reference shared by this timer's queue entries.
+        /// Gets or sets the shared queue reference, allocated when the timer is first scheduled.
         /// </summary>
-        public QueueReference Reference { get; } = new();
+        public QueueReference? Reference { get; set; }
 
         /// <summary>
         /// Gets or sets the period of the timer, in scheduler ticks.
@@ -361,7 +372,8 @@ public sealed class SimulatedTimeProvider : TimeProvider
         /// <summary>
         /// Changes the due time and period of the timer.
         /// </summary>
-        /// <returns>True if the timer was successfully rescheduled; false if it was already disposed.</returns>
+        /// <remarks>A callback already captured for dispatch still runs with its captured state.</remarks>
+        /// <returns>True if the timer was updated, including when disabled; false if it was already disposed.</returns>
         public bool Change(TimeSpan dueTime, TimeSpan period)
         {
             if (IsDisposed)
@@ -386,23 +398,26 @@ public sealed class SimulatedTimeProvider : TimeProvider
                     return false;
                 }
 
-                var dueTicks = dueTime == Timeout.InfiniteTimeSpan ? long.MaxValue : _owner._schedulerTicks + dueTime.Ticks;
                 PeriodTicks = period == Timeout.InfiniteTimeSpan ? 0 : period.Ticks;
 
-                // Never reorder a queued entry: supersede it, and queue the new schedule.
+                // Invalidate the previous schedule, including any occurrence already collected by Advance.
                 _owner.Unqueue(this);
                 Version++;
                 _owner.Statistics.RecordTimerChange();
                 _owner.CompactIfMostlyStale();
-                _owner.Enqueue(this, dueTicks);
-                _owner.Statistics.RecordQueueEnqueue(_owner._queue.Count);
+                if (dueTime != Timeout.InfiniteTimeSpan)
+                {
+                    _owner.Enqueue(this, _owner._schedulerTicks + dueTime.Ticks);
+                }
+
                 return true;
             }
         }
 
         /// <summary>
-        /// Disposes the timer, preventing it from firing again.
+        /// Disposes the timer and releases its callback and state.
         /// </summary>
+        /// <remarks>A callback already captured for dispatch still runs with its captured state.</remarks>
         public void Dispose()
         {
             lock (_owner._gate)
@@ -422,8 +437,9 @@ public sealed class SimulatedTimeProvider : TimeProvider
         }
 
         /// <summary>
-        /// Asynchronously disposes the timer, preventing it from firing again.
+        /// Disposes the timer and returns a completed operation.
         /// </summary>
+        /// <remarks>A callback already captured for dispatch still runs with its captured state.</remarks>
         public ValueTask DisposeAsync()
         {
             Dispose();
